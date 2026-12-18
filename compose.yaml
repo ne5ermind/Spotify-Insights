@@ -1,0 +1,106 @@
+services:
+  namenode:
+    image: apache/hadoop:3.4.1
+    user: root
+    hostname: namenode
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        if [ ! -f /hdfs/name/current/VERSION ]; then
+          hdfs namenode -format -nonInteractive
+        fi
+        exec hdfs namenode
+    environment: &hadoop
+      HADOOP_CONF_DIR: /config
+    volumes:
+      - ./infra/hadoop:/config:ro
+      - hdfs-name:/hdfs/name
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfs -ls / >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  datanode:
+    image: apache/hadoop:3.4.1
+    user: root
+    hostname: datanode
+    entrypoint: ["hdfs", "datanode"]
+    environment: *hadoop
+    volumes:
+      - ./infra/hadoop:/config:ro
+      - hdfs-data:/hdfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get | grep -q 'Safe mode is OFF' && hdfs dfsadmin -report -live | grep -q 'Live datanodes (1)'"]
+      interval: 5s
+      timeout: 8s
+      retries: 30
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: spotify
+      POSTGRES_USER: spotify
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      SPOTIFY_READER_PASSWORD: ${SPOTIFY_READER_PASSWORD:?Set SPOTIFY_READER_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "spotify", "-d", "spotify"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  spark:
+    profiles: [jobs]
+    build: .
+    environment:
+      SPOTIFY_HDFS_ROOT: hdfs://namenode:8020/spotify
+      SPOTIFY_TIMEZONE: ${SPOTIFY_TIMEZONE:-Europe/Moscow}
+      SPOTIFY_DB_DSN: "host=postgres dbname=spotify user=spotify"
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HADOOP_CONF_DIR: /config
+    volumes:
+      - ./infra/hadoop:/config:ro
+    depends_on:
+      datanode:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  superset-init:
+    build: ./infra/superset
+    entrypoint: ["/bin/sh", "/opt/spotify-superset/init.sh"]
+    environment: &superset
+      SUPERSET_CONFIG_PATH: /opt/spotify-superset/superset_config.py
+      SPOTIFY_THEME: ${SPOTIFY_THEME:-dark}
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Set SUPERSET_SECRET_KEY in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      SPOTIFY_READER_PASSWORD: ${SPOTIFY_READER_PASSWORD:?Set SPOTIFY_READER_PASSWORD in .env}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Set SUPERSET_ADMIN_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  superset:
+    build: ./infra/superset
+    environment: *superset
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8088/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  hdfs-name:
+  hdfs-data:
+  postgres-data:
